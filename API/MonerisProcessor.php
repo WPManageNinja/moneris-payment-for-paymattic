@@ -668,13 +668,13 @@ class MonerisProcessor
     public function handlePaid($submission, $transaction, $vendorTransaction)
     {
         if (!$transaction || $transaction->payment_method != $this->method) {
-            return;
+            return false;
         }
 
         do_action('wppayform/form_submission_activity_start', $transaction->form_id);
 
         if ($transaction->payment_method != 'moneris') {
-            return; // this isn't a moneris standard IPN
+            return false; // this isn't a moneris standard IPN
         }
 
         $status = 'paid';
@@ -698,8 +698,7 @@ class MonerisProcessor
             'card_last_4' => intval($lastFour),
         ];
 
-        // Let's make the payment as paid
-        $this->markAsPaid('paid', $updateData, $transaction);
+        return $this->markAsPaid('paid', $updateData, $transaction);
     }
 
     public function markAsPaid($status, $updateData, $transaction)
@@ -713,7 +712,7 @@ class MonerisProcessor
             ->update($updateData);
 
         if ($updated !== 1) {
-            return;
+            return false;
         }
 
         $submissionModel = new Submission();
@@ -738,6 +737,8 @@ class MonerisProcessor
 
         do_action('wppayform/form_payment_success_moneris', $submission, $transaction, $transaction->form_id, $updateData);
         do_action('wppayform/form_payment_success', $submission, $transaction, $transaction->form_id, $updateData);
+
+        return true;
     }
 
     public function confirmPayment()
@@ -819,9 +820,16 @@ class MonerisProcessor
             $this->sendConfirmError();
         }
 
-        if ($isSubscription) {
-            $this->processSubscriptionSignup($submission, $transaction, $vendorPayment);
-        } else {
+        $claimed = $isSubscription
+            ? $this->processSubscriptionSignup($submission, $transaction, $vendorPayment)
+            : $this->handlePaid($submission, $transaction, $vendorPayment);
+
+        // A parallel confirm that lost the pending-row claim must not report success before the winner finishes.
+        if (!$claimed) {
+            $this->sendConfirmError();
+        }
+
+        if (!$isSubscription) {
             do_action('wppayform_log_data', [
                 'form_id' => $transaction->form_id,
                 'submission_id' => $submission->id,
@@ -830,8 +838,6 @@ class MonerisProcessor
                 'title' => 'Moneris Payment is verified',
                 'content' => 'Moneris payment has been marked as paid'
             ]);
-
-            $this->handlePaid($submission, $transaction, $vendorPayment);
         }
 
         $returnData['confirmation'] = ConfirmationHelper::getFormConfirmation($submission->form_id, $submission);
@@ -924,7 +930,7 @@ class MonerisProcessor
             ->update($updateData);
 
         if ($updated !== 1) {
-            return;
+            return false;
         }
 
         $data['status'] = 'active';
@@ -958,5 +964,7 @@ class MonerisProcessor
         );
 
         (new Submission())->updateSubmission($submission->id, $submissionData);
+
+        return true;
     }
 }
