@@ -98,36 +98,22 @@ class MonerisProcessor
         $response = $this->makePreloadRequest($keys, $submission, $transaction, $formDataFormatted, $form_data, $currency, $hasSubscriptions, $totalPayable)['response'];
 
         if ($response['success'] === 'false') {
-            $errorData = $response['error'];
-            // Function to recursively collect all values from the nested errorData array
-                if (is_array($errorData)) {
-                    function collectValues($array) {
-                        $values = [];
-                        foreach ($array as $value) {
-                            if (is_array($value)) {
-                                $values = array_merge($values, collectValues($value));
-                            } else {
-                                $values[] = $value;
-                            }
-                        }
-                        return $values;
-                    }
+            $errorData = Arr::get($response, 'error');
+            do_action('wppayform_log_data', [
+                'form_id' => $submission->form_id,
+                'submission_id' => $submission->id,
+                'type' => 'activity',
+                'created_by' => 'Paymattic BOT',
+                'title' => 'Moneris Modal is failed',
+                'content' => is_array($errorData) ? wp_json_encode($errorData) : sanitize_text_field((string) $errorData)
+            ]);
 
-                    // Collect all values from the nested array
-                    $values = collectValues($errorData);
-                    // Join the values array into a single string
-                    $errorMessage = implode(' and ', $values);
-                    wp_send_json([
-                        'errors'      => $errorMessage
-                    ], 423);
-                } else {
-                    wp_send_json([
-                        'errors'      => $errorData
-                    ], 423);
-                }
+            wp_send_json([
+                'errors'      => __('Moneris payment method failed to initiate', 'wp-payment-form-pro')
+            ], 423);
         }
 
-        $ticket = $response['ticket'];
+        $ticket = Arr::get($response, 'ticket');
         if (!$ticket) {
             $submissionModel = new Submission();
             $submission = $submissionModel->getSubmission($transaction->submission_id);
@@ -152,6 +138,8 @@ class MonerisProcessor
             ], 423);
         }
 
+        // confirmPayment() only accepts the ticket issued here, so a receipt from another checkout can't settle this submission.
+        (new Submission())->updateMeta($submission->id, 'moneris_checkout_ticket', sanitize_text_field($ticket));
 
         if ($ticket && !$transaction) {
             $subscription = $this->getValidSubscription($submission);
@@ -162,7 +150,6 @@ class MonerisProcessor
 
         $checkoutData = [
             'store_id' => $keys['store_id'],
-            'api_token' => $keys['api_token'],
             'checkout_id' => $keys['checkout_id'],
             'ticket' => $ticket,
             'environment' => $paymentMode == 'live' ? 'prod' : 'qa',
@@ -222,12 +209,9 @@ class MonerisProcessor
 
         if ($requireBillingAddress) {
             if (empty($address)) {
-                return [
-                    'response' => array(
-                        'success' => 'false',
-                        'error' => __('Billing Address is required.', 'wp-payment-form-pro')
-                    )
-                ];
+                wp_send_json([
+                    'errors' => __('Billing Address is required.', 'wp-payment-form-pro')
+                ], 423);
             }
         }
 
@@ -504,6 +488,7 @@ class MonerisProcessor
                 'charge_id'      => '',
                 'transaction_type' => 'subscription',
                 'payment_method' => 'moneris',
+                'payment_mode'   => $paymentMode,
                 'payment_total'  => $paymentTotal,
                 'currency'       => $currency,
                 'status'         => 'pending',
@@ -636,7 +621,7 @@ class MonerisProcessor
         }
 
         // We just need the first subscriptipn
-        return $validSubscriptions[0];
+        return $validSubscriptions ? $validSubscriptions[0] : null;
     }
 
     protected function getPaymentMode($formId = false)
@@ -683,28 +668,29 @@ class MonerisProcessor
     public function handlePaid($submission, $transaction, $vendorTransaction)
     {
         if (!$transaction || $transaction->payment_method != $this->method) {
-            return;
+            return false;
         }
 
         do_action('wppayform/form_submission_activity_start', $transaction->form_id);
 
         if ($transaction->payment_method != 'moneris') {
-            return; // this isn't a moneris standard IPN
+            return false; // this isn't a moneris standard IPN
         }
 
         $status = 'paid';
-        $paymentTotal = intval($vendorTransaction['amount'] * 100);
+        // confirmPayment() has already checked that the receipt amount equals this total.
+        $paymentTotal = $transaction->payment_total;
         $currency = $transaction->currency;
-        $cardFist6Last4 = $vendorTransaction['first6last4'];
+        $cardFist6Last4 = Arr::get($vendorTransaction, 'first6last4', '');
         $lastFour = substr($cardFist6Last4, -4);
-        $cardType = $vendorTransaction['card_type'];
+        $cardType = Arr::get($vendorTransaction, 'card_type', '');
         if ('V' === $cardType) {
             $cardType = 'visa';
         }
 
         $updateData = [
             'status' => $status,
-            'payment_note'     => maybe_serialize($vendorTransaction),
+            'payment_note'     => maybe_serialize($this->getReceiptNote($vendorTransaction)),
             'charge_id'        => sanitize_text_field(Arr::get($vendorTransaction, 'order_no')),
             'payment_total' => $paymentTotal,
             'currency'      => $currency,
@@ -712,12 +698,23 @@ class MonerisProcessor
             'card_last_4' => intval($lastFour),
         ];
 
-        // Let's make the payment as paid
-        $this->markAsPaid('paid', $updateData, $transaction);
+        return $this->markAsPaid('paid', $updateData, $transaction);
     }
 
     public function markAsPaid($status, $updateData, $transaction)
     {
+        $transactionModel = new Transaction();
+        $updateData['updated_at'] = current_time('Y-m-d H:i:s');
+
+        // Concurrent confirm requests can all pass the earlier pending check; only the one that flips the row fires success hooks.
+        $updated = $transactionModel->where('id', $transaction->id)
+            ->where('status', 'pending')
+            ->update($updateData);
+
+        if ($updated !== 1) {
+            return false;
+        }
+
         $submissionModel = new Submission();
         $submission = $submissionModel->getSubmission($transaction->submission_id);
 
@@ -727,14 +724,8 @@ class MonerisProcessor
             'updated_at' => current_time('Y-m-d H:i:s')
         );
 
-       
-
         $submissionModel->where('id', $transaction->submission_id)->update($submissionData);
 
-        $transactionModel = new Transaction();
-        $updateData['updated_at'] = current_time('Y-m-d H:i:s');
-
-        $transactionModel->where('id', $transaction->id)->update($updateData);
         $transaction = $transactionModel->getTransaction($transaction->id);
         do_action('wppayform_log_data', [
             'form_id' => $transaction->form_id,
@@ -746,126 +737,208 @@ class MonerisProcessor
 
         do_action('wppayform/form_payment_success_moneris', $submission, $transaction, $transaction->form_id, $updateData);
         do_action('wppayform/form_payment_success', $submission, $transaction, $transaction->form_id, $updateData);
+
+        return true;
     }
 
     public function confirmPayment()
     {
-        $data = $_REQUEST;
-        $formId = $data['form_id'];
-        $transactionId = sanitize_text_field($data['transaction_id']);
-        $submissionId = sanitize_text_field($data['submission_id']);
+        $submissionId = absint(Arr::get($_REQUEST, 'submission_id'));
+        $ticket = sanitize_text_field(wp_unslash(Arr::get($_REQUEST, 'ticket', '')));
 
-        $hasTransaction = $transactionId;
+        $submissionModel = new Submission();
+        $submission = $submissionModel->getSubmission($submissionId);
 
-        $ticket = sanitize_text_field(Arr::get($data, 'ticket'));
+        // The ticket is the proof of ownership: only startCheckout() issues it, and only to the submitter's browser.
+        $issuedTicket = $submission ? (string) $submissionModel->getMeta($submission->id, 'moneris_checkout_ticket') : '';
+        if (!$ticket || !$issuedTicket || !hash_equals($issuedTicket, $ticket)) {
+            $this->sendConfirmError();
+        }
 
-        $keys = \MonerisPaymentForPaymattic\Settings\MonerisSettings::getApiKeys($formId);
+        $paymentMode = $this->getPaymentMode($submission->form_id);
+        $transaction = Transaction::where('submission_id', $submission->id)
+            ->where('payment_method', $this->method)
+            ->where('status', 'pending')
+            ->orderBy('id', 'desc')
+            ->first();
+
+        if (!$transaction || $transaction->payment_mode !== $paymentMode) {
+            $this->sendConfirmError();
+        }
+
+        $keys = \MonerisPaymentForPaymattic\Settings\MonerisSettings::getApiKeys($submission->form_id);
         // populate the receipt request args
         $receiptRequestArgs = [];
         $receiptRequestArgs['store_id'] = $keys['store_id'];
         $receiptRequestArgs['api_token'] = $keys['api_token'];
         $receiptRequestArgs['checkout_id'] = $keys['checkout_id'];
         $receiptRequestArgs['ticket'] = $ticket;
-        $receiptRequestArgs['environment'] = (new \MonerisPaymentForPaymattic\Settings\MonerisSettings())::isLive($formId) ? 'prod' : 'qa';
+        $receiptRequestArgs['environment'] = $paymentMode == 'live' ? 'prod' : 'qa';
         $receiptRequestArgs['action'] = 'receipt';
-        
-        $submission = (new Submission())->getSubmission($submissionId);
-        $transaction = (new Transaction())->getTransaction($transactionId);
 
         // get receipt and verify
         $api = new API();
-        $response = $api->makeApiCall('', $receiptRequestArgs, $formId, 'POST')['response'];
-        if ($response['success'] === 'false') {
-            do_action('wppayform/form_payment_failed', $submission, $submission->form_id, $transaction, 'moneris');
-            wp_send_json_error(array(
-                'message' => $response['error'],
-                'payment_error' => true,
-                'type' => 'error',
-                'form_events' => [
-                    'payment_failed'
-                ]
-            ), 423);
+        $response = Arr::get($api->makeApiCall('', $receiptRequestArgs, $submission->form_id, 'POST'), 'response', []);
+        $receipt = Arr::get($response, 'receipt', []);
+        $vendorPayment = Arr::get($receipt, 'cc', []);
+
+        if (Arr::get($response, 'success') !== 'true' || Arr::get($receipt, 'result') !== 'a') {
+            do_action('wppayform_log_data', [
+                'form_id' => $submission->form_id,
+                'submission_id' => $submission->id,
+                'type' => 'activity',
+                'created_by' => 'Paymattic BOT',
+                'title' => 'Moneris Payment is failed to verify',
+                'content' => 'Moneris receipt was not approved. Result: ' . sanitize_text_field((string) Arr::get($receipt, 'result', ''))
+            ]);
+
+            if (Arr::get($response, 'success') !== 'true') {
+                do_action('wppayform/form_payment_failed', $submission, $submission->form_id, $transaction, 'moneris');
+            }
+
+            $this->sendConfirmError();
         }
 
-        $vendorPayment = $response['receipt']['cc'];
-        if ('d' === $response['receipt']['result']) {
-            wp_send_json_error(array(
-                'message' => 'Payment could not be verified. Please contact site admin',
-                'payment_error' => true,
-                'type' => 'error',
-                'form_events' => [
-                    'payment_failed'
-                ]
-            ), 423);
-        }
-        if (isset($vendorPayment['recur_success']) && $vendorPayment['recur_success'] === 'true') {
-            $subscriptionTransaction = Transaction::where('submission_id', $submission->id)
-                ->where('transaction_type', 'subscription')
-                ->first();
-            if (!$subscriptionTransaction) {
-                wp_send_json_error(array(
-                    'message' => 'Subscription transaction not found',
-                    'payment_error' => true,
-                    'type' => 'error',
-                    'form_events' => [
-                        'payment_failed'
-                    ]
-                ), 423);
-            }
-            $this->processSubscriptionSignup($submission, $subscriptionTransaction, $vendorPayment);
-        }
-        if ( $transaction ) {
-            if ( $response['success'] === 'true') {
-                do_action('wppayform_log_data', [
-                    'form_id' => $transaction->form_id,
-                    'submission_id' => $submission->id,
-                    'type' => 'activity',
-                    'created_by' => 'Paymattic BOT',
-                    'title' => 'Moneris Payment is verified',
-                    'content' => 'Moneris payment has been marked as paid'
-                ]);
-    
-                $this->handlePaid($submission, $transaction, $vendorPayment);
-            }
-            if (is_wp_error($vendorPayment)) {
-                do_action('wppayform_log_data', [
-                    'form_id' => $transaction->form_id,
-                    'submission_id' => $submission->id,
-                    'type' => 'activity',
-                    'created_by' => 'Paymattic BOT',
-                    'title' => 'Moneris Payment is failed to verify',
-                    'content' => $vendorPayment->get_error_message()
-                ]);
-    
-                wp_send_json_error(array(
-                    'message' => $vendorPayment->get_error_message(),
-                    'payment_error' => true,
-                    'type' => 'error',
-                    'form_events' => [
-                        'payment_failed'
-                    ]
-                ), 423);
-            }
+        $isSubscription = $transaction->transaction_type === 'subscription';
+        $paidAmount = $this->amountToCents(Arr::get($vendorPayment, 'amount'));
+
+        if ($paidAmount !== intval($transaction->payment_total) || ($isSubscription && Arr::get($vendorPayment, 'recur_success') !== 'true')) {
+            do_action('wppayform_log_data', [
+                'form_id' => $submission->form_id,
+                'submission_id' => $submission->id,
+                'type' => 'activity',
+                'created_by' => 'Paymattic BOT',
+                'title' => 'Moneris Payment is failed to verify',
+                'content' => sprintf(
+                    'Moneris receipt does not match the transaction. Expected amount: %d, received amount: %s, recurring: %s',
+                    intval($transaction->payment_total),
+                    null === $paidAmount ? 'invalid' : $paidAmount,
+                    sanitize_text_field((string) Arr::get($vendorPayment, 'recur_success', 'n/a'))
+                )
+            ]);
+
+            $this->sendConfirmError();
         }
 
+        $claimed = $isSubscription
+            ? $this->processSubscriptionSignup($submission, $transaction, $vendorPayment)
+            : $this->handlePaid($submission, $transaction, $vendorPayment);
 
-        $confirmation = ConfirmationHelper::getFormConfirmation($submission->form_id, $submission);
-        $returnData['payment'] = $vendorPayment;
-        $returnData['confirmation'] = $confirmation;
+        // A parallel confirm that lost the pending-row claim must not report success before the winner finishes.
+        if (!$claimed) {
+            $this->sendConfirmError();
+        }
+
+        if (!$isSubscription) {
+            do_action('wppayform_log_data', [
+                'form_id' => $transaction->form_id,
+                'submission_id' => $submission->id,
+                'type' => 'activity',
+                'created_by' => 'Paymattic BOT',
+                'title' => 'Moneris Payment is verified',
+                'content' => 'Moneris payment has been marked as paid'
+            ]);
+        }
+
+        $returnData['confirmation'] = ConfirmationHelper::getFormConfirmation($submission->form_id, $submission);
         wp_send_json_success($returnData, 200);
+    }
+
+    private function sendConfirmError()
+    {
+        wp_send_json_error(array(
+            'message' => __('Payment could not be verified. Please contact site admin', 'wp-payment-form-pro'),
+            'payment_error' => true,
+            'type' => 'error',
+            'form_events' => [
+                'payment_failed'
+            ]
+        ), 423);
+    }
+
+    /**
+     * Converts a Moneris amount string ("12.50") to cents without float math.
+     *
+     * @return int|null null when the value is not a plain decimal amount
+     */
+    private function amountToCents($amount)
+    {
+        if (!is_scalar($amount) || !preg_match('/^(\d+)(?:\.(\d{1,2}))?$/', (string) $amount, $matches)) {
+            return null;
+        }
+
+        $fraction = isset($matches[2]) ? str_pad($matches[2], 2, '0') : '00';
+
+        return intval($matches[1]) * 100 + intval($fraction);
+    }
+
+    /**
+     * The receipt fields kept on the transaction; card BIN, expiry and customer details are dropped.
+     */
+    private function getReceiptNote($vendorPayment)
+    {
+        $note = Arr::only((array) $vendorPayment, [
+            'order_no',
+            'transaction_no',
+            'reference_no',
+            'transaction_type',
+            'transaction_date_time',
+            'amount',
+            'response_code',
+            'approval_code',
+            'card_type',
+            'recur_success',
+            'result',
+        ]);
+
+        return array_map(function ($value) {
+            return is_scalar($value) ? sanitize_text_field((string) $value) : '';
+        }, $note);
     }
 
     public function processSubscriptionSignup($submission, $transaction, $vendorPayment)
     {
         // We just need the first subscription
         $subscription = $this->getValidSubscription($submission);
-       
+        if (!$subscription) {
+            $this->sendConfirmError();
+        }
+
+        $status = 'paid';
+        $cardFist6Last4 = Arr::get($vendorPayment, 'first6last4', '');
+        $lastFour = substr($cardFist6Last4, -4);
+        $cardType = Arr::get($vendorPayment, 'card_type', '');
+        if ('V' === $cardType) {
+            $cardType = 'visa';
+        }
+
+        // now transaction related to the subscription but be sure it's not a subscription invoice or direct payment
+        $updateData = [
+            'status' => $status,
+            'payment_note'     => maybe_serialize($this->getReceiptNote($vendorPayment)),
+            'charge_id'        => sanitize_text_field(Arr::get($vendorPayment, 'order_no')),
+            'payment_total' => $transaction->payment_total,
+            'currency'      => $transaction->currency,
+            'card_brand' => sanitize_text_field($cardType),
+            'card_last_4' => intval($lastFour),
+            'updated_at' => current_time('Y-m-d H:i:s'),
+        ];
+
+        // Concurrent confirm requests can all pass the earlier pending check; only the one that flips the row activates the subscription.
+        $updated = Transaction::where('id', $transaction->id)
+            ->where('status', 'pending')
+            ->update($updateData);
+
+        if ($updated !== 1) {
+            return false;
+        }
+
         $data['status'] = 'active';
         // vendor_subscriptipn_id is intentionally mistaken as it is in the DB
-        $data['vendor_subscriptipn_id'] = $vendorPayment['order_no'];
-        $data['vendor_response'] = maybe_serialize($vendorPayment);
-        $data['payment_total'] = $vendorPayment['amount'] * 100;
-       
+        $data['vendor_subscriptipn_id'] = sanitize_text_field(Arr::get($vendorPayment, 'order_no'));
+        $data['vendor_response'] = maybe_serialize($this->getReceiptNote($vendorPayment));
+        $data['payment_total'] = $transaction->payment_total;
+
         $subscriptionModel = new Subscription();
 
         $subscriptionModel->updateSubscription($subscription['id'], $data);
@@ -875,56 +948,23 @@ class MonerisProcessor
             'submission_id' => $submission->id,
             'type' => 'activity',
             'created_by' => 'Paymattic BOT',
-            'title' => 'Moneris Payment is failed to verify',
+            'title' => 'Moneris Subscription is activated',
             'content' => 'Moneris subscription payment has been marked as active'
         ]);
 
         do_action('wppayform/subscription_payment_activated', $submission, $subscription, $submission->form_id, $vendorPayment);
         do_action('wppayform/subscription_payment_activate_moneris', $submission, $subscription, $submission->form_id, $vendorPayment);
 
-          
-        // Its a subscription only transaction where the payment is made 1.00 as moneris dose not allow 0 dollar transaction
-        $status = 'paid';
-        $currency = $transaction->currency;
-        $cardFist6Last4 = $vendorPayment['first6last4'];
-        $lastFour = substr($cardFist6Last4, -4);
-        $cardType = $vendorPayment['card_type'];
-        if ('V' === $cardType) {
-            $cardType = 'visa';
-        }
-
         // update submission status to remove confusion as it is just a subscription signup not a payment,
         // we need to have at least 1.00 dollar transaction, which customer pay as subscription signup fee if there is no extra payment
         $submissionData = array(
             'payment_status' => $status,
-            'payment_total' => $vendorPayment['amount'] * 100,
+            'payment_total' => $transaction->payment_total,
             'updated_at' => current_time('Y-m-d H:i:s')
         );
 
-        $submissionModel = new Submission();
-        $submissionModel->updateSubmission($submission->id, $submissionData);
+        (new Submission())->updateSubmission($submission->id, $submissionData);
 
-        // now transaction related to the subscription but be sure it's not a subscription invoice or direct payment
-        $updateData = [
-            'status' => $status,
-            'payment_note'     => maybe_serialize($vendorPayment),
-            'charge_id'        => sanitize_text_field(Arr::get($vendorPayment, 'order_no')),
-            'payment_total' => $vendorPayment['amount'] * 100,
-            'currency'      => $currency,
-            'card_brand' => sanitize_text_field($cardType),
-            'card_last_4' => intval($lastFour),
-        ];
-
-       
-        $transactionModel = new Transaction();
-        $transactionModel->updateTransaction($transaction->id, $updateData);
-
-        // update transaction related submission also
-        $submissionModel->updateSubmission($transaction->submission_id, $submissionData);
-        $confirmation = ConfirmationHelper::getFormConfirmation($submission->form_id, $submission);
-        $returnData['payment'] = $vendorPayment;
-        $returnData['confirmation'] = $confirmation;
-        wp_send_json_success($returnData, 200);
-
+        return true;
     }
 }
